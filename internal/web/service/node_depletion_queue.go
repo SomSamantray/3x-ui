@@ -23,6 +23,7 @@ import (
 
 const depletionDeliveryPage = 1024
 const depletionRetryInterval = 5 * time.Second
+const depletionHeldRetryInterval = time.Hour
 
 var remoteDepletionDispatchActive atomic.Bool
 
@@ -224,6 +225,11 @@ func deliverLegacyDepletion(ctx context.Context, queue func() *gorm.DB, remote *
 		generations[row.Generation] = struct{}{}
 	}
 	if len(emails) == 0 {
+		// Nothing new to send: stop probing a receiver that cannot resolve these.
+		if err := queue().Where("legacy_dispatched_at <> 0").
+			Update("last_attempt_at", time.Now().Add(depletionHeldRetryInterval).UnixMilli()).Error; err != nil {
+			return err
+		}
 		return errors.New("legacy depletion cutoff outcome unknown; awaiting receiver upgrade")
 	}
 	// One restart covers every cutoff queued before this batch for this receiver.
@@ -240,7 +246,8 @@ func deliverLegacyDepletion(ctx context.Context, queue func() *gorm.DB, remote *
 		return nil
 	}
 	if err := setMark(time.Now().UnixMilli()); err != nil {
-		return err
+		// Nothing was sent, so release any partial marks.
+		return errors.Join(err, setMark(0))
 	}
 	err := remote.DropDepletedSessions(ctx, emails)
 	if err == nil {

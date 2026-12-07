@@ -113,12 +113,21 @@ type remoteInterruptedError struct{ error }
 
 func (e *remoteInterruptedError) Unwrap() error { return e.error }
 
+// remoteNotSentError marks a failure raised before the request left this process.
+type remoteNotSentError struct{ error }
+
+func (e *remoteNotSentError) Unwrap() error { return e.error }
+
 // IsNotDispatched reports whether err proves the request never reached the
-// receiver because no connection was established. Any other failure, including
-// a timeout, reset or error status, may follow a request the receiver executed.
+// receiver: it failed before being sent, or no connection was established.
+// Any other failure, including a timeout, reset or error status, may follow a
+// request the receiver executed.
 func IsNotDispatched(err error) bool {
+	var notSent *remoteNotSentError
 	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
+	var dns *net.DNSError
+	return errors.As(err, &notSent) || errors.Is(err, netsafe.ErrPrivateAddressBlocked) ||
+		errors.As(err, &dns) || (errors.As(err, &op) && op.Op == "dial")
 }
 
 func remoteIOError(err error) error {
@@ -379,7 +388,13 @@ func (r *Remote) doRequest(ctx context.Context, method, path string, body any, r
 	return r.doScopedRequest(ctx, method, path, body, remoteHTTPTimeout, refuseRedirects)
 }
 
-func (r *Remote) doScopedRequest(ctx context.Context, method, path string, body any, timeout time.Duration, refuseRedirects bool) (*envelope, error) {
+func (r *Remote) doScopedRequest(ctx context.Context, method, path string, body any, timeout time.Duration, refuseRedirects bool) (result *envelope, err error) {
+	sending := false
+	defer func() {
+		if err != nil && !sending {
+			err = &remoteNotSentError{err}
+		}
+	}()
 	// mtls nodes authenticate via the client certificate, so a bearer token is
 	// optional for them; every other mode still requires one.
 	if r.node.ApiToken == "" && r.node.TlsVerifyMode != "mtls" {
@@ -488,6 +503,7 @@ func (r *Remote) doScopedRequest(ctx context.Context, method, path string, body 
 			GotFirstResponseByte: func() { diagnostic.FirstByte.Store(int64(snapshotdiag.Measure(time.Since(started)))) },
 		}))
 	}
+	sending = true
 	resp, err := client.Do(req)
 	if diagnostic != nil {
 		diagnostic.Headers = snapshotdiag.Measure(time.Since(started))
