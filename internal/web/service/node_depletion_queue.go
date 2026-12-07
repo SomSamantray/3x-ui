@@ -27,7 +27,9 @@ const depletionRetryInterval = 5 * time.Second
 var remoteDepletionDispatchActive atomic.Bool
 
 func depletionNodeBinding(n *model.Node) string {
-	fields := []any{n.Id, n.CreatedAt, n.Scheme, n.Address, n.Port, n.BasePath, n.ApiToken,
+	// The API token is excluded: rotating it keeps the same receiver, so the
+	// queued cutoff must survive until the receiver verifies it.
+	fields := []any{n.Id, n.CreatedAt, n.Scheme, n.Address, n.Port, n.BasePath,
 		n.AllowPrivateAddress, n.TlsVerifyMode, n.PinnedCertSha256, n.OutboundTag}
 	raw, _ := json.Marshal(fields)
 	sum := sha256.Sum256(raw)
@@ -44,7 +46,7 @@ func queueRemoteDepletion(tx *gorm.DB, byNode map[int][]string) error {
 		binding := depletionNodeBinding(&node)
 		for _, batch := range chunkStrings(byNode[node.Id], sqlInChunk) {
 			var clients []model.ClientRecord
-			if err := tx.Select("id", "email", "updated_at").Where("email IN ?", batch).Find(&clients).Error; err != nil {
+			if err := tx.Select("id", "email").Where("email IN ?", batch).Find(&clients).Error; err != nil {
 				return err
 			}
 			if len(clients) == 0 {
@@ -53,7 +55,7 @@ func queueRemoteDepletion(tx *gorm.DB, byNode map[int][]string) error {
 			rows := make([]model.NodePendingDepletion, 0, len(clients))
 			for _, client := range clients {
 				rows = append(rows, model.NodePendingDepletion{
-					NodeID: node.Id, Email: client.Email, ClientID: client.Id, ClientVersion: client.UpdatedAt,
+					NodeID: node.Id, Email: client.Email, ClientID: client.Id,
 					Binding: binding, ReceiverGUID: node.Guid, Generation: generation,
 				})
 			}
@@ -152,10 +154,13 @@ func deliverRemoteDepletion(ctx context.Context, db *gorm.DB, nodeID int, due in
 			candidates = append(candidates, row.Email)
 		}
 	}
+	// A cutoff stays valid while the same client record is still disabled on this
+	// node. Unrelated edits to the record must not cancel it; renewal (enable) or
+	// recreation (new id) does.
 	versions := make(map[string]model.ClientRecord, len(candidates))
 	for _, batch := range chunkStrings(candidates, sqlInChunk) {
 		var clients []model.ClientRecord
-		if err := db.Model(&model.ClientRecord{}).Select("id", "email", "updated_at").
+		if err := db.Model(&model.ClientRecord{}).Select("id", "email").
 			Where("email IN ? AND enable = ?", batch, false).
 			Where("EXISTS (SELECT 1 FROM client_inbounds JOIN inbounds ON inbounds.id = client_inbounds.inbound_id WHERE client_inbounds.client_id = clients.id AND inbounds.node_id = ?)", nodeID).
 			Find(&clients).Error; err != nil {
@@ -170,7 +175,7 @@ func deliverRemoteDepletion(ctx context.Context, db *gorm.DB, nodeID int, due in
 	for _, row := range rows {
 		client := versions[row.Email]
 		if row.Binding != binding || (row.ReceiverGUID != "" && row.ReceiverGUID != node.Guid) ||
-			client.Id == 0 || row.ClientID != client.Id || row.ClientVersion != client.UpdatedAt {
+			client.Id == 0 || row.ClientID != client.Id {
 			remove = append(remove, row)
 		} else {
 			live = append(live, row)
@@ -189,19 +194,7 @@ func deliverRemoteDepletion(ctx context.Context, db *gorm.DB, nodeID int, due in
 		return err
 	}
 	if !modern {
-		// One legacy forced restart covers every cutoff queued before this batch.
-		// Consume them first since a lost acknowledgement is ambiguous.
-		generations := make(map[string]struct{})
-		for _, row := range live {
-			generations[row.Generation] = struct{}{}
-		}
-		for _, batch := range chunkStrings(slices.Sorted(maps.Keys(generations)), sqlInChunk) {
-			if err := queue().Where("binding = ? AND (receiver_guid = '' OR receiver_guid = ?) AND generation IN ?", binding,
-				node.Guid, batch).Delete(&model.NodePendingDepletion{}).Error; err != nil {
-				return err
-			}
-		}
-		return remote.DropDepletedSessions(ctx, emails)
+		return deliverLegacyDepletion(ctx, queue, remote, binding, &node, live)
 	}
 	if node.Guid == "" {
 		return errors.New("waiting for receiver identity")
@@ -210,4 +203,57 @@ func deliverRemoteDepletion(ctx context.Context, db *gorm.DB, nodeID int, due in
 		return err
 	}
 	return updateDepletionPage(db, live, 0, true)
+}
+
+// deliverLegacyDepletion sends one forced restart to a receiver that cannot
+// acknowledge cutoffs. The restart is not idempotent, so the queued rows are
+// marked before sending and only removed once the receiver accepts it. A failure
+// that provably never reached the receiver clears the mark for a later retry. Any
+// other outcome is ambiguous: the rows stay held, never replayed, until the
+// receiver upgrades (modern confirmation resolves them), the client is renewed or
+// recreated, or the node is removed or rebound.
+func deliverLegacyDepletion(ctx context.Context, queue func() *gorm.DB, remote *runtime.Remote, binding string,
+	node *model.Node, live []model.NodePendingDepletion) error {
+	var emails []string
+	generations := make(map[string]struct{})
+	for _, row := range live {
+		if row.LegacyDispatchedAt != 0 {
+			continue
+		}
+		emails = append(emails, row.Email)
+		generations[row.Generation] = struct{}{}
+	}
+	if len(emails) == 0 {
+		return errors.New("legacy depletion cutoff outcome unknown; awaiting receiver upgrade")
+	}
+	// One restart covers every cutoff queued before this batch for this receiver.
+	scope := func(batch []string) *gorm.DB {
+		return queue().Where("binding = ? AND (receiver_guid = '' OR receiver_guid = ?) AND generation IN ?", binding, node.Guid, batch)
+	}
+	batches := chunkStrings(slices.Sorted(maps.Keys(generations)), sqlInChunk)
+	setMark := func(mark int64) error {
+		for _, batch := range batches {
+			if err := scope(batch).Update("legacy_dispatched_at", mark).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := setMark(time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	err := remote.DropDepletedSessions(ctx, emails)
+	if err == nil {
+		// The restart also covers earlier held rows for this receiver.
+		return queue().Where("binding = ? AND (receiver_guid = '' OR receiver_guid = ?) AND legacy_dispatched_at <> 0", binding, node.Guid).
+			Delete(&model.NodePendingDepletion{}).Error
+	}
+	if runtime.IsNotDispatched(err) {
+		if merr := setMark(0); merr != nil {
+			return errors.Join(err, merr)
+		}
+		return err
+	}
+	logger.Warningf("node %d: legacy depletion cutoff outcome unknown, holding %d queued clients without replay: %v", node.Id, len(emails), err)
+	return err
 }

@@ -113,6 +113,14 @@ type remoteInterruptedError struct{ error }
 
 func (e *remoteInterruptedError) Unwrap() error { return e.error }
 
+// IsNotDispatched reports whether err proves the request never reached the
+// receiver because no connection was established. Any other failure, including
+// a timeout, reset or error status, may follow a request the receiver executed.
+func IsNotDispatched(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
 func remoteIOError(err error) error {
 	var network net.Error
 	var dns *net.DNSError
